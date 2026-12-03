@@ -199,11 +199,7 @@ async fn run_ui(
                 }
             },
             changed = mesh_changed(mesh_changes) => {
-                if let Ok(event) = &changed
-                    && let Some(update) = private_update(event)
-                {
-                    app.apply(update);
-                }
+                // Every change, private ones included, is read from the snapshot.
                 match changed.map(|_| ()) {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Some(mesh) = mesh {
@@ -223,30 +219,6 @@ async fn run_ui(
         }
     }
     Ok(())
-}
-
-/// Direct-message events from the mesh engine, as UI updates.
-fn private_update(event: &serde_json::Value) -> Option<Update> {
-    let data = event.get("data")?;
-    match event.get("event")?.as_str()? {
-        "private" => {
-            let m: bitchatd::PrivateMessage = serde_json::from_value(data.clone()).ok()?;
-            Some(Update::Message(bitchat_linux::types::Message {
-                id: m.id,
-                room: Room::Private(m.peer_id.clone()),
-                author: m.peer_id,
-                nickname: m.nickname,
-                text: m.text,
-                timestamp_ms: m.timestamp,
-                mine: m.mine,
-            }))
-        }
-        "dmStatus" => Some(Update::DmStatus {
-            id: data.get("id")?.as_str()?.to_owned(),
-            status: serde_json::from_value(data.get("status")?.clone()).ok()?,
-        }),
-        _ => None,
-    }
 }
 
 async fn mesh_changed(

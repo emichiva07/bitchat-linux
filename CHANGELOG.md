@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Harden encrypted DMs after an adversarial review against the iOS and Android sources: resend until acknowledged (recovers phones that lost their session), keep sessions on bad ciphertext, buffer ciphertext that beats message 3, 32-word replay ring, bounded handshakes from any path, receipts only from the recipient, hide Android favorite notices.
+- TUI: `@name` (spaces allowed) opens a private room and is never broadcast; lookalike nicknames show the ID tail; ID matching by the tail the sidebar shows; private messages survive event lag via the snapshot.
 - Add end-to-end encrypted direct messages over the Bluetooth mesh: Noise XX sessions wire-compatible with iOS/Android (4-byte nonce prefix, replay window, crossed-handshake tie-break), typed payloads with delivery acks, `/msg` / `/dm` with `@nickname` rooms and delivery marks.
 - Add a standalone Ratatui client for public BitChat Bluetooth mesh and Nostr location channels.
 - Add nickname and radio controls, independent transport status, scrollback and failed-send feedback.

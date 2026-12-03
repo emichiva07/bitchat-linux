@@ -98,6 +98,29 @@ impl App {
             },
         };
         self.last_mesh_state = Some(snapshot.radio.state);
+        // Private messages and statuses arrive through the snapshot too, so
+        // nothing is lost when change events lag.
+        for m in snapshot.private {
+            let room = Room::Private(m.peer_id.clone());
+            let known = self
+                .private_messages
+                .get(&m.peer_id)
+                .is_some_and(|q| q.iter().any(|old| old.id == m.id));
+            if !known {
+                self.apply(Update::Message(Message {
+                    id: m.id,
+                    room,
+                    author: m.peer_id,
+                    nickname: m.nickname,
+                    text: m.text,
+                    timestamp_ms: m.timestamp,
+                    mine: m.mine,
+                }));
+            }
+        }
+        for (id, status) in snapshot.dm_status {
+            self.apply(Update::DmStatus { id, status });
+        }
         self.mesh_messages.clear();
         for message in snapshot.messages {
             self.insert(Message {
@@ -269,62 +292,122 @@ impl App {
     }
 
     /// Display label: direct rooms show the peer's nickname when known.
+    /// Nickname for a private room's peer, if we know one.
+    fn room_nick(&self, id: &str) -> Option<String> {
+        self.peers
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.nickname.clone())
+            .or_else(|| {
+                self.private_messages
+                    .get(id)
+                    .and_then(|m| m.iter().rev().find(|m| !m.mine))
+                    .map(|m| m.nickname.clone())
+            })
+    }
+
+    /// Everyone we can address: nearby peers and open private rooms.
+    fn contacts(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .peers
+            .iter()
+            .map(|p| (p.id.clone(), p.nickname.clone()))
+            .collect();
+        for id in self.private_messages.keys() {
+            if !out.iter().any(|(known, _)| known == id)
+                && let Some(nick) = self.room_nick(id)
+            {
+                out.push((id.clone(), nick));
+            }
+        }
+        out
+    }
+
+    fn nick_is_shared(&self, id: &str, nick: &str) -> bool {
+        self.contacts()
+            .iter()
+            .any(|(other, n)| other != id && n.to_lowercase() == nick.to_lowercase())
+    }
+
+    /// Display label: `@nick`, plus the ID's tail when two contacts share
+    /// a nickname (`@nick·a1b2c3`), so lookalikes can't hide.
     pub fn room_label(&self, room: &Room) -> String {
         match room {
-            Room::Private(id) => {
-                let nick = self
-                    .peers
-                    .iter()
-                    .find(|p| &p.id == id)
-                    .map(|p| p.nickname.clone())
-                    .or_else(|| {
-                        self.private_messages
-                            .get(id)
-                            .and_then(|m| m.iter().rev().find(|m| !m.mine))
-                            .map(|m| m.nickname.clone())
-                    });
-                match nick {
-                    Some(nick) => format!("@{nick}"),
-                    None => room.label(),
+            Room::Private(id) => match self.room_nick(id) {
+                Some(nick) if self.nick_is_shared(id, &nick) => {
+                    format!("@{nick}·{}", &id[id.len().saturating_sub(6)..])
                 }
-            }
+                Some(nick) => format!("@{nick}"),
+                None => room.label(),
+            },
             _ => room.label(),
         }
     }
 
-    /// Find a nearby peer by nickname (case-insensitive) or ID prefix.
-    fn find_peer(&self, name: &str) -> Result<String, String> {
-        let name = name.trim_start_matches('@');
+    /// Resolve a whole name: a nickname (case-insensitive, spaces allowed),
+    /// `nick·<id tail>` as shown in labels, or 4+ hex characters from the
+    /// start or end of a peer ID (the sidebar shows the end).
+    fn resolve(&self, name: &str) -> Result<String, String> {
+        let name = name.trim().trim_start_matches('@').trim();
         let lower = name.to_lowercase();
-        let hits: Vec<&bitchatd::PeerView> = self
-            .peers
+        let contacts = self.contacts();
+        let (nick, tail) = match lower.rsplit_once('·') {
+            Some((n, t)) => (n.to_owned(), Some(t.to_owned())),
+            None => (lower.clone(), None),
+        };
+        let by_nick: Vec<&(String, String)> = contacts
             .iter()
-            .filter(|p| {
-                p.nickname.to_lowercase() == lower || (name.len() >= 4 && p.id.starts_with(&lower))
+            .filter(|(id, n)| {
+                n.to_lowercase() == nick && tail.as_ref().is_none_or(|t| id.ends_with(t.as_str()))
             })
             .collect();
-        match hits.as_slice() {
-            [one] => Ok(one.id.clone()),
+        match by_nick.as_slice() {
+            [one] => return Ok(one.0.clone()),
+            [] => {}
+            _ => {
+                return Err(format!(
+                    "Several peers are called {name}; add the ID shown in the sidebar: @{name}·<id>"
+                ));
+            }
+        }
+        let hex = lower.len() >= 4 && lower.chars().all(|c| c.is_ascii_hexdigit());
+        let by_id: Vec<&(String, String)> = contacts
+            .iter()
+            .filter(|(id, _)| hex && (id.starts_with(&lower) || id.ends_with(&lower)))
+            .collect();
+        match by_id.as_slice() {
+            [one] => Ok(one.0.clone()),
             [] => Err(format!("No nearby peer named {name}")),
-            _ => Err(format!(
-                "Several peers match {name}; use the ID shown in the sidebar"
-            )),
+            _ => Err(format!("Several peers match {name}; type more of the ID")),
         }
     }
 
-    /// A nearby peer, or an open private room, by nickname or ID prefix.
-    fn private_room_named(&self, name: &str) -> Option<String> {
-        self.find_peer(name).ok().or_else(|| {
-            let wanted = format!("@{}", name.to_lowercase());
-            self.private_messages
-                .keys()
-                .find(|id| {
-                    self.room_label(&Room::Private((*id).clone()))
-                        .to_lowercase()
-                        == wanted
-                })
-                .cloned()
-        })
+    /// The longest known name at the start of `text`, and what follows it.
+    fn resolve_leading<'a>(&self, text: &'a str) -> Result<(String, &'a str), String> {
+        let text = text.trim_start().trim_start_matches('@');
+        let lower = text.to_lowercase();
+        let mut names: Vec<String> = Vec::new();
+        for (id, nick) in self.contacts() {
+            names.push(nick.to_lowercase());
+            names.push(format!(
+                "{}·{}",
+                nick.to_lowercase(),
+                &id[id.len().saturating_sub(6)..]
+            ));
+        }
+        names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+        for name in names {
+            let Some(rest) = lower.strip_prefix(&name) else {
+                continue;
+            };
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let split = text.len() - rest.len();
+                let id = self.resolve(&text[..split])?;
+                return Ok((id, &text[split..]));
+            }
+        }
+        let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        Ok((self.resolve(first)?, rest))
     }
 
     pub fn open_private(&mut self, peer_id: String) -> bool {
@@ -429,20 +512,29 @@ impl App {
                 return None;
             }
         }
-        // A bare `@nick` opens that private room; it is never sent, so
-        // reaching for a DM can't leak into a public room.
-        if let Some(name) = text.strip_prefix('@')
-            && !name.is_empty()
-            && !name.contains(char::is_whitespace)
+        // `@name` opens that private room and is never sent, so reaching for
+        // a DM can't leak into a public room. `@name text` for someone we
+        // know is an ordinary public mention.
+        if let Some(rest) = text.strip_prefix('@')
+            && !rest.trim().is_empty()
         {
-            self.input.reset();
-            match self.private_room_named(name) {
-                Some(id) => {
+            match self.resolve(rest) {
+                Ok(id) => {
+                    self.input.reset();
                     self.open_private(id);
+                    return None;
                 }
-                None => self.notice = Some(format!("No nearby peer named {name}").into()),
+                Err(error) => {
+                    let mention = self
+                        .resolve_leading(rest)
+                        .is_ok_and(|(_, body)| !body.trim().is_empty());
+                    if !mention {
+                        self.input.reset();
+                        self.notice = Some(error.into());
+                        return None;
+                    }
+                }
             }
-            return None;
         }
         if !text.starts_with('/') {
             self.input.reset();
@@ -457,10 +549,8 @@ impl App {
             .or_else(|| text.strip_prefix("/dm "))
         {
             self.input.reset();
-            let rest = rest.trim_start();
-            let (name, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            let peer = match self.find_peer(name) {
-                Ok(peer) => peer,
+            let (peer, body) = match self.resolve_leading(rest) {
+                Ok(found) => found,
                 Err(error) => {
                     self.notice = Some(error.into());
                     return None;
@@ -604,6 +694,8 @@ mod tests {
                     mine: false,
                 })
                 .collect(),
+            private: Vec::new(),
+            dm_status: Vec::new(),
             settings: bitchatd::Settings::default(),
             radio: bitchatd::RadioStatus {
                 state: bitchatd::RadioState::Running,
@@ -934,6 +1026,110 @@ mod tests {
     }
 
     #[test]
+    fn nicknames_with_spaces_never_leak_to_public() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("a1b2c3d4e5f60718", "John Doe"),
+            peer("0000111122223333", "John"),
+        ];
+        // The whole name opens the room, spaces and all.
+        assert_eq!(submit(&mut app, "@John Doe"), None);
+        assert_eq!(app.room, Room::Private("a1b2c3d4e5f60718".into()));
+        app.switch_room(Room::Mesh);
+        // Unknown multi-word @name: refused, not broadcast.
+        assert_eq!(submit(&mut app, "@Jane Roe"), None);
+        assert_eq!(app.notice_text(), Some("No nearby peer named Jane Roe"));
+        // /msg picks the longest matching nickname.
+        assert_eq!(
+            submit(&mut app, "/msg John Doe hola"),
+            Some(Action::Send {
+                room: Room::Private("a1b2c3d4e5f60718".into()),
+                text: "hola".into(),
+                nickname: "me".into()
+            })
+        );
+        assert_eq!(
+            submit(&mut app, "/msg john hey"),
+            Some(Action::Send {
+                room: Room::Private("0000111122223333".into()),
+                text: "hey".into(),
+                nickname: "me".into()
+            })
+        );
+        // A mention of a known peer followed by text is a public message.
+        app.switch_room(Room::Mesh);
+        assert_eq!(
+            submit(&mut app, "@John Doe que tal"),
+            Some(Action::Send {
+                room: Room::Mesh,
+                text: "@John Doe que tal".into(),
+                nickname: "me".into()
+            })
+        );
+    }
+
+    #[test]
+    fn lookalike_nicknames_show_ids_and_need_them() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("aaaa00000000abc123", "Alice"),
+            peer("bbbb00000000def456", "alice"),
+        ];
+        let real = Room::Private("aaaa00000000abc123".into());
+        assert_eq!(app.room_label(&real), "@Alice·abc123");
+        // Ambiguous: refused, with the way out.
+        assert_eq!(submit(&mut app, "@alice"), None);
+        assert!(app.notice_text().unwrap().contains("add the ID"));
+        assert_eq!(app.room, Room::Mesh);
+        // The label as shown, or the ID tail from the sidebar, both work.
+        assert_eq!(submit(&mut app, "@Alice·abc123"), None);
+        assert_eq!(app.room, real);
+        app.switch_room(Room::Mesh);
+        assert_eq!(
+            submit(&mut app, "/msg def456 hola"),
+            Some(Action::Send {
+                room: Room::Private("bbbb00000000def456".into()),
+                text: "hola".into(),
+                nickname: "me".into()
+            })
+        );
+        // A unique nickname keeps the short label.
+        app.peers.pop();
+        assert_eq!(app.room_label(&real), "@Alice");
+    }
+
+    #[test]
+    fn private_messages_recovered_from_snapshot() {
+        let mut app = App::new("me".into(), None);
+        let mut snap = snapshot_with(&[]);
+        snap.private = vec![
+            bitchatd::PrivateMessage {
+                id: "in1".into(),
+                peer_id: "ee73fd26a8ed0e05".into(),
+                nickname: "ingemiDark07".into(),
+                text: "hola".into(),
+                timestamp: 1,
+                mine: false,
+            },
+            bitchatd::PrivateMessage {
+                id: "out1".into(),
+                peer_id: "ee73fd26a8ed0e05".into(),
+                nickname: "ingemiDark07".into(),
+                text: "que tal".into(),
+                timestamp: 2,
+                mine: true,
+            },
+        ];
+        snap.dm_status = vec![("out1".into(), bitchatd::DmStatus::Delivered)];
+        app.apply_mesh(snap.clone());
+        app.apply_mesh(snap);
+        assert!(app.unread.contains("ee73fd26a8ed0e05"));
+        assert_eq!(app.dm_status["out1"], bitchatd::DmStatus::Delivered);
+        assert_eq!(submit(&mut app, "@ingemiDark07"), None);
+        assert_eq!(app.messages().len(), 2);
+    }
+
+    #[test]
     fn dm_status_never_regresses() {
         let mut app = App::new("me".into(), None);
         app.apply(Update::DmStatus {
@@ -1038,6 +1234,8 @@ mod tests {
             },
             peers: Vec::new(),
             messages: Vec::new(),
+            private: Vec::new(),
+            dm_status: Vec::new(),
             settings: bitchatd::Settings::default(),
             radio: bitchatd::RadioStatus {
                 state: bitchatd::RadioState::AdapterOff,

@@ -287,10 +287,10 @@ impl Node {
     }
 
     pub fn snapshot(&self, limit: usize) -> Snapshot {
-        let (me, peers, messages) = self.with_mesh(|m, _| {
+        let (me, peers, messages, (private, dm_status)) = self.with_mesh(|m, _| {
             let all: Vec<_> = m.messages().cloned().collect();
             let recent = all[all.len().saturating_sub(limit)..].to_vec();
-            (m.me(), m.peers(), recent)
+            (m.me(), m.peers(), recent, m.private_log())
         });
         let settings = self
             .settings
@@ -301,6 +301,8 @@ impl Node {
             me,
             peers,
             messages,
+            private,
+            dm_status,
             settings,
             radio: self.radio_status(),
             version: env!("CARGO_PKG_VERSION"),

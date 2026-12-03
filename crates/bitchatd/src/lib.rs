@@ -67,6 +67,10 @@ pub struct Snapshot {
     pub me: Me,
     pub peers: Vec<PeerView>,
     pub messages: Vec<ChatMessage>,
+    /// Recent private messages (both directions), oldest first.
+    pub private: Vec<PrivateMessage>,
+    /// Delivery state of our own private messages, by message ID.
+    pub dm_status: Vec<(String, DmStatus)>,
     pub settings: Settings,
     pub radio: RadioStatus,
     pub version: &'static str,

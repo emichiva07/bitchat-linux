@@ -19,6 +19,9 @@ pub const MAX_HANDSHAKE_MESSAGE_SIZE: usize = 2048;
 const NONCE_PREFIX: usize = 4;
 const TAG_LEN: usize = 16;
 const REPLAY_WINDOW: u64 = 1024;
+/// Ring words: a 1024-nonce window spans up to 17 words, so a 16-word ring
+/// would reuse the oldest word's slot. 32 never collides (as iOS does).
+const RING_WORDS: u64 = 32;
 /// Nonces ride in 4 bytes; iOS refuses to encrypt past `u32::MAX - 1`.
 const NONCE_LIMIT: u64 = u32::MAX as u64 - 1;
 const MAX_NOISE_MESSAGE: usize = 65_535;
@@ -197,12 +200,12 @@ impl Transport {
 #[derive(Default)]
 struct ReplayWindow {
     highest: Option<u64>,
-    bits: [u64; (REPLAY_WINDOW / 64) as usize],
+    bits: [u64; RING_WORDS as usize],
 }
 
 impl ReplayWindow {
     fn slot(n: u64) -> (usize, u64) {
-        (((n / 64) % (REPLAY_WINDOW / 64)) as usize, 1u64 << (n % 64))
+        (((n / 64) % RING_WORDS) as usize, 1u64 << (n % 64))
     }
 
     fn is_fresh(&self, n: u64) -> bool {
@@ -231,9 +234,9 @@ impl ReplayWindow {
             // Clear the words that slide out of the window.
             let old_word = h / 64;
             let new_word = n / 64;
-            let words = REPLAY_WINDOW / 64;
+            let words = RING_WORDS;
             if new_word - old_word >= words {
-                self.bits = [0; (REPLAY_WINDOW / 64) as usize];
+                self.bits = [0; RING_WORDS as usize];
             } else {
                 for w in old_word + 1..=new_word {
                     self.bits[(w % words) as usize] = 0;
@@ -315,6 +318,24 @@ mod tests {
         }
         b.decrypt(&last).unwrap();
         assert_eq!(b.decrypt(&old), Err(NoiseError::Replay));
+    }
+
+    #[test]
+    fn oldest_nonces_in_window_stay_rejected() {
+        // Found in review: with a 16-word ring, nonces 1..63 were accepted
+        // again after 0..=1024 had been seen.
+        let mut w = ReplayWindow::default();
+        for n in 0..=1024 {
+            assert!(w.is_fresh(n));
+            w.mark(n);
+        }
+        for n in [1, 63, 64, 500, 1024] {
+            assert!(!w.is_fresh(n), "nonce {n} replayed");
+        }
+        // Far ahead: everything old is out of the window.
+        w.mark(10_000);
+        assert!(!w.is_fresh(8_000));
+        assert!(w.is_fresh(9_999));
     }
 
     #[test]
