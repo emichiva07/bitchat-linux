@@ -38,20 +38,27 @@ pub struct App {
     last_mesh_state: Option<bitchatd::RadioState>,
 }
 
-/// `text` without a leading `lower_name`, compared case-insensitively.
-/// Works on whole characters of the original, so lowercasing that changes
-/// byte lengths (`İ` → `i̇`) can't split a character.
-fn strip_prefix_caseless<'a>(text: &'a str, lower_name: &str) -> Option<&'a str> {
-    if lower_name.is_empty() {
+/// Case-insensitive form used to compare names. Greek final sigma folds to
+/// σ so that a name lowercased as a whole (`ΑΣ` → `ας`) and one folded char
+/// by char (`Σ` → `σ`) compare equal.
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ς', "σ")
+}
+
+/// `text` without a leading `folded_name` (see [`fold`]), compared
+/// case-insensitively. Works on whole characters of the original, so
+/// lowercasing that changes byte lengths (`İ` → `i̇`) can't split a character.
+fn strip_prefix_caseless<'a>(text: &'a str, folded_name: &str) -> Option<&'a str> {
+    if folded_name.is_empty() {
         return Some(text);
     }
     let mut folded = String::new();
     for (index, ch) in text.char_indices() {
-        folded.extend(ch.to_lowercase());
-        if folded == lower_name {
+        folded.extend(ch.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c }));
+        if folded == folded_name {
             return Some(&text[index + ch.len_utf8()..]);
         }
-        if !lower_name.starts_with(&folded) {
+        if !folded_name.starts_with(&folded) {
             return None;
         }
     }
@@ -354,7 +361,7 @@ impl App {
     fn nick_is_shared(&self, id: &str, nick: &str) -> bool {
         self.contacts()
             .iter()
-            .any(|(other, n)| other != id && n.to_lowercase() == nick.to_lowercase())
+            .any(|(other, n)| other != id && fold(n) == fold(nick))
     }
 
     /// Display label: `@nick`, plus the ID's tail when two contacts share
@@ -379,12 +386,12 @@ impl App {
     /// over another's ID by naming itself after it.
     fn resolve(&self, name: &str) -> Result<String, String> {
         let name = name.trim().trim_start_matches('@').trim();
-        let lower = name.to_lowercase();
+        let lower = fold(name);
         let contacts = self.contacts();
         let by_nick = |nick: &str, tail: Option<&str>| -> Vec<String> {
             contacts
                 .iter()
-                .filter(|(id, n)| n.to_lowercase() == nick && tail.is_none_or(|t| id.ends_with(t)))
+                .filter(|(id, n)| fold(n) == nick && tail.is_none_or(|t| id.ends_with(t)))
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -413,6 +420,9 @@ impl App {
             (n, _) if n > 1 => Err(format!(
                 "Several peers are called {name}; add the ID shown in the sidebar: @{name}·<id>"
             )),
+            (0, _) => Err(format!(
+                "Several peer IDs match {name}; type more of the ID"
+            )),
             _ => Err(format!(
                 "{name} matches a nickname and another peer's ID; type more of the ID"
             )),
@@ -420,29 +430,55 @@ impl App {
     }
 
     /// The longest known name at the start of `text`, and what follows it.
+    /// Nicknames may contain spaces, so if a shorter name of another peer
+    /// also fits (`bob` vs `bob hello`), the choice is refused as ambiguous.
     fn resolve_leading<'a>(&self, text: &'a str) -> Result<(String, &'a str), String> {
         let text = text.trim_start().trim_start_matches('@');
-        let mut names: Vec<String> = Vec::new();
+        // (folded name, written as `nick·<id tail>`, which is never ambiguous)
+        let mut names: Vec<(String, bool)> = Vec::new();
         for (id, nick) in self.contacts() {
-            names.push(nick.to_lowercase());
-            names.push(format!(
-                "{}·{}",
-                nick.to_lowercase(),
-                &id[id.len().saturating_sub(6)..]
-            ));
+            names.push((fold(&nick), false));
+            let tail = &id[id.len().saturating_sub(6)..];
+            names.push((format!("{}·{tail}", fold(&nick)), true));
         }
-        names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
-        for name in names {
+        names.sort_by_key(|(n, _)| std::cmp::Reverse(n.chars().count()));
+        let mut best: Option<(String, &'a str, &'a str)> = None;
+        for (name, explicit) in names {
             let Some(rest) = strip_prefix_caseless(text, &name) else {
                 continue;
             };
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                let head = &text[..text.len() - rest.len()];
-                return Ok((self.resolve(head)?, rest));
+            if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+                continue;
             }
+            let head = &text[..text.len() - rest.len()];
+            match &best {
+                None if explicit => return Ok((self.resolve(head)?, rest)),
+                None => best = Some((self.resolve(head)?, head, rest)),
+                Some((id, long, _)) => {
+                    if self.resolve(head).is_ok_and(|other| &other != id) {
+                        return Err(format!(
+                            "\"{long}\" and \"{head}\" are different peers; \
+                             write @nick·<id> as shown in the sidebar"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((id, _, rest)) = best {
+            return Ok((id, rest));
         }
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         Ok((self.resolve(first)?, rest))
+    }
+
+    /// Whether `text` is a known nickname followed by more words (a public
+    /// mention). Which peer it names doesn't matter: nothing is routed by it.
+    fn starts_with_known_name(&self, text: &str) -> bool {
+        self.contacts().iter().any(|(_, nick)| {
+            strip_prefix_caseless(text, &fold(nick)).is_some_and(|rest| {
+                rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
+            })
+        })
     }
 
     pub fn open_private(&mut self, peer_id: String) -> bool {
@@ -560,9 +596,7 @@ impl App {
                     return None;
                 }
                 Err(error) => {
-                    let mention = self
-                        .resolve_leading(rest)
-                        .is_ok_and(|(_, body)| !body.trim().is_empty());
+                    let mention = self.starts_with_known_name(rest);
                     if !mention {
                         self.input.reset();
                         self.notice = Some(error.into());
@@ -1075,9 +1109,12 @@ mod tests {
         // Unknown multi-word @name: refused, not broadcast.
         assert_eq!(submit(&mut app, "@Jane Roe"), None);
         assert_eq!(app.notice_text(), Some("No nearby peer named Jane Roe"));
-        // /msg picks the longest matching nickname.
+        // "John" + "Doe hola" or "John Doe" + "hola": refused as ambiguous.
+        assert_eq!(submit(&mut app, "/msg John Doe hola"), None);
+        assert!(app.notice_text().unwrap().contains("different peers"));
+        // The sidebar form settles it.
         assert_eq!(
-            submit(&mut app, "/msg John Doe hola"),
+            submit(&mut app, "/msg John Doe·f60718 hola"),
             Some(Action::Send {
                 room: Room::Private("a1b2c3d4e5f60718".into()),
                 text: "hola".into(),
@@ -1191,6 +1228,68 @@ mod tests {
         assert_eq!(strip_prefix_caseless("İz rest", "i\u{307}z"), Some(" rest"));
         assert_eq!(strip_prefix_caseless("ÄBC", "äb"), Some("C"));
         assert_eq!(strip_prefix_caseless("ab", "abc"), None);
+    }
+
+    #[test]
+    fn greek_final_sigma_matches_and_never_misroutes() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("a1b2c3d4e5f60718", "ΑΣ B"),
+            peer("0000111122223333", "ana"),
+        ];
+        // Whole-string lowercase gives ς, char folding σ: both must match.
+        for typed in ["ΑΣ B hello", "ας b hello", "ασ b hello"] {
+            assert_eq!(
+                app.resolve_leading(typed),
+                Ok(("a1b2c3d4e5f60718".to_string(), " hello")),
+                "{typed}"
+            );
+        }
+        // A peer named after the prefix used to receive the message.
+        app.peers.push(peer("ffee000000000001", "ΑΣ"));
+        assert!(app.resolve_leading("ΑΣ B hello").is_err());
+        assert_eq!(app.resolve("ασ"), Ok("ffee000000000001".to_string()));
+    }
+
+    #[test]
+    fn ambiguous_hex_id_says_so() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("aaaa000000000001", "Zed"),
+            peer("aaaa000000000002", "Yan"),
+        ];
+        assert_eq!(submit(&mut app, "/msg aaaa hi"), None);
+        assert!(
+            app.notice_text()
+                .unwrap()
+                .contains("Several peer IDs match aaaa")
+        );
+    }
+
+    #[test]
+    fn a_spaced_nickname_cannot_swallow_a_shorter_one() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("a1b2c3d4e5f60718", "bob"),
+            peer("ffee000000000001", "bob hello"),
+        ];
+        assert_eq!(submit(&mut app, "/msg bob hello world"), None);
+        assert!(app.notice_text().unwrap().contains("different peers"));
+        assert_eq!(app.room, Room::Mesh);
+        // The sidebar form picks either one.
+        assert_eq!(
+            app.resolve_leading("bob·f60718 hello world"),
+            Ok(("a1b2c3d4e5f60718".to_string(), " hello world"))
+        );
+        assert_eq!(
+            app.resolve_leading("bob hello·000001 world"),
+            Ok(("ffee000000000001".to_string(), " world"))
+        );
+        // Without a competing peer the spaced name still works.
+        assert_eq!(
+            app.resolve_leading("bob hi"),
+            Ok(("a1b2c3d4e5f60718".to_string(), " hi"))
+        );
     }
 
     #[test]

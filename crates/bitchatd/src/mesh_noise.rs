@@ -35,7 +35,9 @@ pub const HANDSHAKE_ATTEMPTS: u8 = 3;
 pub const ACK_TIMEOUT_MS: u64 = 15_000;
 /// Resend rounds (each after a fresh handshake) before a message fails.
 pub const RESEND_ROUNDS: u8 = 3;
-/// Handshake messages we send per peer per minute (iOS accepts 10).
+/// Handshake messages a peer may receive from us per minute. iOS checks
+/// every incoming handshake message against 10 per peer, so an initiation
+/// costs 2 (message 1 and 3) and a response costs 1 (message 2).
 pub const HANDSHAKES_PER_PEER_MINUTE: usize = 10;
 /// Handshakes others may start with us per minute in total (iOS: 30).
 /// Our own initiations only obey the per-peer limit, so strangers can't use
@@ -557,10 +559,11 @@ impl Mesh {
         }
         let q = self.dms.hs_sent.entry(peer).or_default();
         fresh(q);
-        if q.len() >= HANDSHAKES_PER_PEER_MINUTE {
+        let cost = if responding { 1 } else { 2 };
+        if q.len() + cost > HANDSHAKES_PER_PEER_MINUTE {
             return false;
         }
-        q.push_back(now);
+        q.extend(std::iter::repeat_n(now, cost));
         if responding {
             self.dms.hs_global.push_back(now);
         }
@@ -1105,6 +1108,24 @@ mod tests {
     }
 
     #[test]
+    fn handshake_budget_counts_messages_like_ios() {
+        let (mut a, b) = linked_pair();
+        let peer = b.peer_id();
+        // An initiation sends message 1 and 3: 2 of iOS's 10 per minute.
+        for _ in 0..5 {
+            assert!(a.handshake_allowed(peer, NOW, false));
+        }
+        assert!(!a.handshake_allowed(peer, NOW, false));
+        assert!(!a.handshake_allowed(peer, NOW, true));
+        // The window slides after a minute; a response costs 1.
+        let later = NOW + 60_000;
+        for _ in 0..10 {
+            assert!(a.handshake_allowed(peer, later, true));
+        }
+        assert!(!a.handshake_allowed(peer, later, true));
+    }
+
+    #[test]
     fn message_one_flood_from_one_peer_is_rate_limited() {
         let (a, mut b) = linked_pair();
         let mut replies = 0;
@@ -1246,10 +1267,11 @@ mod tests {
             failed_at - NOW
         );
         assert!(a.dms.pending.is_empty());
-        // Never more than iOS's 10 handshake messages per peer per minute.
+        // Never more than iOS's 10 handshake messages per peer per minute:
+        // each initiation sent here is message 1, and message 3 follows it.
         for (i, t) in handshakes.iter().enumerate() {
             let in_minute = handshakes[i..].iter().filter(|u| **u - *t < 60_000).count();
-            assert!(in_minute <= HANDSHAKES_PER_PEER_MINUTE);
+            assert!(2 * in_minute <= HANDSHAKES_PER_PEER_MINUTE);
         }
     }
 
