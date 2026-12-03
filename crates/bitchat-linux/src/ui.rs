@@ -246,8 +246,12 @@ pub fn render(frame: &mut Frame, app: &App) {
             room_line("#mesh", app.room == Room::Mesh),
         ];
         for id in app.private_rooms() {
+            let unread = if app.unread.contains(&id) { " •" } else { "" };
             let room = Room::Private(id);
-            lines.push(room_line(&app.room_label(&room), app.room == room));
+            lines.push(room_line(
+                &format!("{}{unread}", app.room_label(&room)),
+                app.room == room,
+            ));
         }
         if let Some(hash) = &app.geohash {
             lines.push(room_line(

@@ -29,6 +29,8 @@ pub struct App {
     private_messages: HashMap<String, VecDeque<Message>>,
     /// Delivery state of our own direct messages, by message ID.
     pub dm_status: HashMap<String, bitchatd::DmStatus>,
+    /// Direct rooms with messages not yet looked at.
+    pub unread: std::collections::HashSet<String>,
     failed_sends: VecDeque<FailedSend>,
     drafts: HashMap<Room, Input>,
     last_mesh_state: Option<bitchatd::RadioState>,
@@ -60,6 +62,7 @@ impl App {
             internet_messages: VecDeque::new(),
             private_messages: HashMap::new(),
             dm_status: HashMap::new(),
+            unread: Default::default(),
             failed_sends: VecDeque::new(),
             drafts: HashMap::new(),
             last_mesh_state: None,
@@ -121,8 +124,10 @@ impl App {
                     && self.room != message.room
                 {
                     let from = bitchatd::clean_message(&message.nickname);
-                    self.notice = Some(format!("Private message from {from} — /msg {from}").into());
-                    let _ = id;
+                    self.notice = Some(
+                        format!("Private message from {from} — type @{from} or press Tab").into(),
+                    );
+                    self.unread.insert(id.clone());
                 }
                 self.insert(message);
             }
@@ -222,6 +227,9 @@ impl App {
         if !previous.value().is_empty() {
             self.drafts.insert(self.room.clone(), previous);
         }
+        if let Room::Private(id) = &room {
+            self.unread.remove(id);
+        }
         self.room = room;
         self.scroll = 0;
         true
@@ -302,6 +310,21 @@ impl App {
                 "Several peers match {name}; use the ID shown in the sidebar"
             )),
         }
+    }
+
+    /// A nearby peer, or an open private room, by nickname or ID prefix.
+    fn private_room_named(&self, name: &str) -> Option<String> {
+        self.find_peer(name).ok().or_else(|| {
+            let wanted = format!("@{}", name.to_lowercase());
+            self.private_messages
+                .keys()
+                .find(|id| {
+                    self.room_label(&Room::Private((*id).clone()))
+                        .to_lowercase()
+                        == wanted
+                })
+                .cloned()
+        })
     }
 
     pub fn open_private(&mut self, peer_id: String) -> bool {
@@ -405,6 +428,21 @@ impl App {
                 self.switch_room(Room::Internet(alias));
                 return None;
             }
+        }
+        // A bare `@nick` opens that private room; it is never sent, so
+        // reaching for a DM can't leak into a public room.
+        if let Some(name) = text.strip_prefix('@')
+            && !name.is_empty()
+            && !name.contains(char::is_whitespace)
+        {
+            self.input.reset();
+            match self.private_room_named(name) {
+                Some(id) => {
+                    self.open_private(id);
+                }
+                None => self.notice = Some(format!("No nearby peer named {name}").into()),
+            }
+            return None;
         }
         if !text.starts_with('/') {
             self.input.reset();
@@ -849,6 +887,50 @@ mod tests {
         // Tab cycles mesh → dms.
         app.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
         assert_eq!(app.room, Room::Mesh);
+    }
+
+    #[test]
+    fn bare_at_nick_opens_the_room_and_is_never_sent() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![peer("ee73fd26a8ed0e05", "ingemiDark07")];
+        // The phone writes first: unread marker and a hint.
+        app.apply(Update::Message(Message {
+            id: "m1".into(),
+            room: Room::Private("ee73fd26a8ed0e05".into()),
+            author: "ee73fd26a8ed0e05".into(),
+            nickname: "ingemiDark07".into(),
+            text: "hola".into(),
+            timestamp_ms: 1,
+            mine: false,
+        }));
+        assert!(app.unread.contains("ee73fd26a8ed0e05"));
+        assert!(app.notice_text().unwrap().contains("@ingemiDark07"));
+        // What the user typed in #mesh: must switch, not broadcast.
+        assert_eq!(submit(&mut app, "@ingemiDark07"), None);
+        assert_eq!(app.room, Room::Private("ee73fd26a8ed0e05".into()));
+        assert!(app.unread.is_empty());
+        assert_eq!(app.messages().len(), 1);
+        // Case-insensitive; unknown names are refused, not sent.
+        app.switch_room(Room::Mesh);
+        assert_eq!(submit(&mut app, "@INGEMIDARK07"), None);
+        assert_eq!(app.room, Room::Private("ee73fd26a8ed0e05".into()));
+        app.switch_room(Room::Mesh);
+        assert_eq!(submit(&mut app, "@nadie"), None);
+        assert_eq!(app.room, Room::Mesh);
+        // The peer left Nearby: its open room still resolves by nickname.
+        app.peers.clear();
+        assert_eq!(submit(&mut app, "@ingemiDark07"), None);
+        assert_eq!(app.room, Room::Private("ee73fd26a8ed0e05".into()));
+        // A mention with text stays a normal public message.
+        app.switch_room(Room::Mesh);
+        assert_eq!(
+            submit(&mut app, "@ingemiDark07 hola a todos"),
+            Some(Action::Send {
+                room: Room::Mesh,
+                text: "@ingemiDark07 hola a todos".into(),
+                nickname: "me".into()
+            })
+        );
     }
 
     #[test]
