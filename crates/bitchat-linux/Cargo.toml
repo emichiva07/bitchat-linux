@@ -25,6 +25,7 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tui-input = "0.15"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 nostr-sdk = { version = "0.45.4", features = ["local-relay"] }

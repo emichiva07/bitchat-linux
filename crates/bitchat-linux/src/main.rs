@@ -30,6 +30,21 @@ impl Drop for TerminalRestore {
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config::parse();
+    // Optional diagnostics: BITCHAT_LOG=/path/file (the TUI owns the terminal).
+    if let Some(path) = std::env::var_os("BITCHAT_LOG") {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        tracing_subscriber::fmt()
+            .with_writer(std::sync::Mutex::new(file))
+            .with_ansi(false)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "bitchatd=debug,bitchat_linux=debug".into()),
+            )
+            .init();
+    }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("bitchat-linux requires an interactive terminal");
     }

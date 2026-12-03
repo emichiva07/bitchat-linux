@@ -33,6 +33,8 @@ Open the phone's **Mesh** channel nearby. The terminal starts in `#mesh`; `/mesh
 
 Enter `/join <geohash>` using the same geohash as the phone. No location is detected automatically. Relays are selected from BitChat's relay directory; both clients must share a relay.
 
+Diagnostics: `BITCHAT_LOG=/tmp/bitchat.log bitchat-linux` writes debug logs (handshakes, relays) to a file; `RUST_LOG` overrides the filter.
+
 Startup options: `--geohash <geohash>`, repeatable `--relay <url>`, and `--no-bluetooth`. Use `--help` for all options.
 
 ## Controls

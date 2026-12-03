@@ -227,6 +227,7 @@ impl Mesh {
                         previous,
                     },
                 );
+                tracing::info!("noise: initiating handshake with {to}");
                 out.push(self.directed(MessageType::NoiseHandshake, to, m1, now));
             }
             Err(e) => tracing::warn!("starting handshake with {to}: {e}"),
@@ -286,8 +287,13 @@ impl Mesh {
                 Err(_) => return restore(self, previous),
             },
         };
-        if hs.read(msg).is_err() {
-            tracing::debug!("bad handshake message from {from}");
+        let role = hs.role();
+        tracing::debug!(
+            "noise: handshake message ({} B) from {from} as {role:?}",
+            msg.len()
+        );
+        if let Err(e) = hs.read(msg) {
+            tracing::warn!("noise: bad handshake message from {from}: {e}");
             return restore(self, previous);
         }
         if !hs.is_finished() && hs.my_turn() {
@@ -318,6 +324,7 @@ impl Mesh {
                     tracing::warn!("handshake key for {from} differs from its announce");
                     return restore(self, previous);
                 }
+                tracing::info!("noise: session established with {from} ({:?})", role);
                 self.dms.sessions.insert(from, Session::Established(t));
                 self.dms.attempts.remove(&from);
                 self.flush_outbox(from, now, out);
