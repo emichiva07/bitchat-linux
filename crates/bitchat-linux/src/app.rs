@@ -31,9 +31,31 @@ pub struct App {
     pub dm_status: HashMap<String, bitchatd::DmStatus>,
     /// Direct rooms with messages not yet looked at.
     pub unread: std::collections::HashSet<String>,
+    /// Private message IDs cleared with /clear (the daemon still has them).
+    dismissed: std::collections::HashSet<String>,
     failed_sends: VecDeque<FailedSend>,
     drafts: HashMap<Room, Input>,
     last_mesh_state: Option<bitchatd::RadioState>,
+}
+
+/// `text` without a leading `lower_name`, compared case-insensitively.
+/// Works on whole characters of the original, so lowercasing that changes
+/// byte lengths (`İ` → `i̇`) can't split a character.
+fn strip_prefix_caseless<'a>(text: &'a str, lower_name: &str) -> Option<&'a str> {
+    if lower_name.is_empty() {
+        return Some(text);
+    }
+    let mut folded = String::new();
+    for (index, ch) in text.char_indices() {
+        folded.extend(ch.to_lowercase());
+        if folded == lower_name {
+            return Some(&text[index + ch.len_utf8()..]);
+        }
+        if !lower_name.starts_with(&folded) {
+            return None;
+        }
+    }
+    None
 }
 
 impl App {
@@ -63,6 +85,7 @@ impl App {
             private_messages: HashMap::new(),
             dm_status: HashMap::new(),
             unread: Default::default(),
+            dismissed: Default::default(),
             failed_sends: VecDeque::new(),
             drafts: HashMap::new(),
             last_mesh_state: None,
@@ -100,12 +123,17 @@ impl App {
         self.last_mesh_state = Some(snapshot.radio.state);
         // Private messages and statuses arrive through the snapshot too, so
         // nothing is lost when change events lag.
+        // Cleared IDs the daemon has since forgotten need no memory either.
+        let live: std::collections::HashSet<&str> =
+            snapshot.private.iter().map(|m| m.id.as_str()).collect();
+        self.dismissed.retain(|id| live.contains(id.as_str()));
         for m in snapshot.private {
             let room = Room::Private(m.peer_id.clone());
-            let known = self
-                .private_messages
-                .get(&m.peer_id)
-                .is_some_and(|q| q.iter().any(|old| old.id == m.id));
+            let known = self.dismissed.contains(&m.id)
+                || self
+                    .private_messages
+                    .get(&m.peer_id)
+                    .is_some_and(|q| q.iter().any(|old| old.id == m.id));
             if !known {
                 self.apply(Update::Message(Message {
                     id: m.id,
@@ -346,46 +374,54 @@ impl App {
 
     /// Resolve a whole name: a nickname (case-insensitive, spaces allowed),
     /// `nick·<id tail>` as shown in labels, or 4+ hex characters from the
-    /// start or end of a peer ID (the sidebar shows the end).
+    /// start or end of a peer ID (the sidebar shows the end). A hex string
+    /// that is also someone else's nickname is ambiguous: a peer can't take
+    /// over another's ID by naming itself after it.
     fn resolve(&self, name: &str) -> Result<String, String> {
         let name = name.trim().trim_start_matches('@').trim();
         let lower = name.to_lowercase();
         let contacts = self.contacts();
-        let (nick, tail) = match lower.rsplit_once('·') {
-            Some((n, t)) => (n.to_owned(), Some(t.to_owned())),
-            None => (lower.clone(), None),
+        let by_nick = |nick: &str, tail: Option<&str>| -> Vec<String> {
+            contacts
+                .iter()
+                .filter(|(id, n)| n.to_lowercase() == nick && tail.is_none_or(|t| id.ends_with(t)))
+                .map(|(id, _)| id.clone())
+                .collect()
         };
-        let by_nick: Vec<&(String, String)> = contacts
-            .iter()
-            .filter(|(id, n)| {
-                n.to_lowercase() == nick && tail.as_ref().is_none_or(|t| id.ends_with(t.as_str()))
-            })
-            .collect();
-        match by_nick.as_slice() {
-            [one] => return Ok(one.0.clone()),
-            [] => {}
-            _ => {
-                return Err(format!(
-                    "Several peers are called {name}; add the ID shown in the sidebar: @{name}·<id>"
-                ));
-            }
+        // The whole text as a nickname first (nicknames may contain '·').
+        let mut hits = by_nick(&lower, None);
+        if hits.is_empty()
+            && let Some((nick, tail)) = lower.rsplit_once('·')
+        {
+            hits = by_nick(nick, Some(tail));
         }
         let hex = lower.len() >= 4 && lower.chars().all(|c| c.is_ascii_hexdigit());
-        let by_id: Vec<&(String, String)> = contacts
+        let by_id: Vec<String> = contacts
             .iter()
             .filter(|(id, _)| hex && (id.starts_with(&lower) || id.ends_with(&lower)))
+            .map(|(id, _)| id.clone())
             .collect();
-        match by_id.as_slice() {
-            [one] => Ok(one.0.clone()),
-            [] => Err(format!("No nearby peer named {name}")),
-            _ => Err(format!("Several peers match {name}; type more of the ID")),
+        let mut all = hits.clone();
+        for id in &by_id {
+            if !all.contains(id) {
+                all.push(id.clone());
+            }
+        }
+        match (hits.len(), all.as_slice()) {
+            (_, [one]) => Ok(one.clone()),
+            (_, []) => Err(format!("No nearby peer named {name}")),
+            (n, _) if n > 1 => Err(format!(
+                "Several peers are called {name}; add the ID shown in the sidebar: @{name}·<id>"
+            )),
+            _ => Err(format!(
+                "{name} matches a nickname and another peer's ID; type more of the ID"
+            )),
         }
     }
 
     /// The longest known name at the start of `text`, and what follows it.
     fn resolve_leading<'a>(&self, text: &'a str) -> Result<(String, &'a str), String> {
         let text = text.trim_start().trim_start_matches('@');
-        let lower = text.to_lowercase();
         let mut names: Vec<String> = Vec::new();
         for (id, nick) in self.contacts() {
             names.push(nick.to_lowercase());
@@ -397,13 +433,12 @@ impl App {
         }
         names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
         for name in names {
-            let Some(rest) = lower.strip_prefix(&name) else {
+            let Some(rest) = strip_prefix_caseless(text, &name) else {
                 continue;
             };
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                let split = text.len() - rest.len();
-                let id = self.resolve(&text[..split])?;
-                return Ok((id, &text[split..]));
+                let head = &text[..text.len() - rest.len()];
+                return Ok((self.resolve(head)?, rest));
             }
         }
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -618,8 +653,9 @@ impl App {
                     Room::Internet(_) => self.internet_messages.clear(),
                     Room::Private(id) => {
                         if let Some(m) = self.private_messages.get_mut(id) {
-                            m.clear();
+                            self.dismissed.extend(m.drain(..).map(|m| m.id));
                         }
+                        self.unread.remove(id);
                     }
                 }
                 self.failed_sends.retain(|send| send.room != self.room);
@@ -1127,6 +1163,91 @@ mod tests {
         assert_eq!(app.dm_status["out1"], bitchatd::DmStatus::Delivered);
         assert_eq!(submit(&mut app, "@ingemiDark07"), None);
         assert_eq!(app.messages().len(), 2);
+    }
+
+    #[test]
+    fn unicode_case_folding_cannot_crash_or_misroute() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("a1b2c3d4e5f60718", "İz"),
+            peer("0000111122223333", "ana"),
+        ];
+        // 'İ' lowercases to two chars (3 bytes): used to slice mid-character.
+        assert_eq!(
+            submit(&mut app, "/msg İz hola"),
+            Some(Action::Send {
+                room: Room::Private("a1b2c3d4e5f60718".into()),
+                text: "hola".into(),
+                nickname: "me".into()
+            })
+        );
+        app.switch_room(Room::Mesh);
+        assert_eq!(submit(&mut app, "@İz"), None);
+        assert_eq!(app.room, Room::Private("a1b2c3d4e5f60718".into()));
+        app.switch_room(Room::Mesh);
+        for odd in ["@İİİ x", "/msg İ x", "@ana İ", "/msg ana İstanbul"] {
+            let _ = submit(&mut app, odd);
+        }
+        assert_eq!(strip_prefix_caseless("İz rest", "i\u{307}z"), Some(" rest"));
+        assert_eq!(strip_prefix_caseless("ÄBC", "äb"), Some("C"));
+        assert_eq!(strip_prefix_caseless("ab", "abc"), None);
+    }
+
+    #[test]
+    fn a_nickname_cannot_hijack_another_peers_id() {
+        let mut app = App::new("me".into(), None);
+        // The attacker names itself after the victim's ID tail.
+        app.peers = vec![
+            peer("aaaa00000000abc123", "victim"),
+            peer("bbbb00000000def456", "abc123"),
+        ];
+        assert_eq!(submit(&mut app, "/msg abc123 secreto"), None);
+        assert!(app.notice_text().unwrap().contains("type more of the ID"));
+        assert_eq!(app.room, Room::Mesh);
+        // More of the ID settles it.
+        assert_eq!(
+            submit(&mut app, "/msg 00000000abc123 secreto"),
+            Some(Action::Send {
+                room: Room::Private("aaaa00000000abc123".into()),
+                text: "secreto".into(),
+                nickname: "me".into()
+            })
+        );
+    }
+
+    #[test]
+    fn nicknames_with_the_separator_still_resolve() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![peer("a1b2c3d4e5f60718", "a·b")];
+        assert_eq!(submit(&mut app, "@a·b"), None);
+        assert_eq!(app.room, Room::Private("a1b2c3d4e5f60718".into()));
+    }
+
+    #[test]
+    fn clearing_a_private_room_sticks() {
+        let mut app = App::new("me".into(), None);
+        let mut snap = snapshot_with(&[]);
+        snap.private = vec![bitchatd::PrivateMessage {
+            id: "in1".into(),
+            peer_id: "ee73fd26a8ed0e05".into(),
+            nickname: "ingemiDark07".into(),
+            text: "hola".into(),
+            timestamp: 1,
+            mine: false,
+        }];
+        app.apply_mesh(snap.clone());
+        app.open_private("ee73fd26a8ed0e05".into());
+        assert_eq!(
+            submit(&mut app, "/clear"),
+            Some(Action::Clear(Room::Private("ee73fd26a8ed0e05".into())))
+        );
+        app.switch_room(Room::Mesh);
+        app.notice = None;
+        app.apply_mesh(snap);
+        assert!(app.unread.is_empty());
+        assert!(app.notice_text().is_none());
+        app.open_private("ee73fd26a8ed0e05".into());
+        assert!(app.messages().is_empty());
     }
 
     #[test]

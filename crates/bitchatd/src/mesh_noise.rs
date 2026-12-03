@@ -29,10 +29,22 @@ pub const HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 /// Handshake attempts before queued messages fail.
 pub const HANDSHAKE_ATTEMPTS: u8 = 3;
 /// A sent message with no delivery ack after this long triggers a fresh
-/// handshake and a resend.
-pub const ACK_TIMEOUT_MS: u64 = 8_000;
+/// handshake and a resend. Each round waits one step longer (15, 30, 45 s),
+/// so the retries outlast iOS's 60 s rollback cooldown and slow multi-hop
+/// acks aren't mistaken for loss.
+pub const ACK_TIMEOUT_MS: u64 = 15_000;
 /// Resend rounds (each after a fresh handshake) before a message fails.
-pub const RESEND_ROUNDS: u8 = 2;
+pub const RESEND_ROUNDS: u8 = 3;
+/// Handshake messages we send per peer per minute (iOS accepts 10).
+pub const HANDSHAKES_PER_PEER_MINUTE: usize = 10;
+/// Handshakes others may start with us per minute in total (iOS: 30).
+/// Our own initiations only obey the per-peer limit, so strangers can't use
+/// up the budget we need to reach real peers.
+pub const RESPONSES_PER_MINUTE: usize = 30;
+/// Established sessions kept; beyond it, sessions with strangers go first.
+pub const SESSIONS_MAX: usize = 400;
+/// Delivered acks kept per peer to resend after a re-handshake.
+pub const PENDING_ACKS_MAX: usize = 32;
 /// Queued private messages per peer (iOS keeps 100).
 pub const OUTBOX_MAX: usize = 100;
 /// Don't answer a sessionless peer's ciphertext with a handshake more often.
@@ -40,9 +52,10 @@ pub const RESYNC_COOLDOWN_MS: u64 = 5_000;
 /// An unauthenticated message 1 may replace an established session at most
 /// this often (iOS allows 10 handshake messages per peer per minute).
 pub const REKEY_COOLDOWN_MS: u64 = 5_000;
-/// Handshakes in flight at once. Message 1 is unauthenticated and cheap to
-/// spoof under many peer IDs, so the table is bounded; stalled entries time
-/// out after [`HANDSHAKE_TIMEOUT_MS`].
+/// Handshakes others start with us, in flight at once. Message 1 is
+/// unauthenticated and cheap to spoof under many peer IDs, so these are
+/// bounded; stalled entries time out after [`HANDSHAKE_TIMEOUT_MS`]. Our own
+/// initiations don't count: a flood of strangers can't stop us from sending.
 pub const HANDSHAKES_MAX: usize = 32;
 /// Ciphertext held per peer while its handshake completes (iOS: 4 for 20 s).
 pub const EARLY_MAX: usize = 4;
@@ -97,6 +110,8 @@ struct Pending {
     text: String,
     /// When it last went out; `None` while waiting for a session.
     sent_at: Option<u64>,
+    /// Resend rounds used (reset whenever the peer acknowledges anything).
+    rounds: u8,
 }
 
 #[derive(Default)]
@@ -104,7 +119,13 @@ pub(super) struct Dms {
     sessions: HashMap<PeerId, Session>,
     pending: HashMap<PeerId, VecDeque<Pending>>,
     attempts: HashMap<PeerId, u8>,
-    rounds: HashMap<PeerId, u8>,
+    /// We gave up our initiator role to their message 1 (maybe forged): the
+    /// attempt it cost doesn't count against the budget.
+    yielded: HashSet<PeerId>,
+    hs_sent: HashMap<PeerId, VecDeque<u64>>,
+    hs_global: VecDeque<u64>,
+    /// Acks we sent under keys the peer may already have dropped.
+    pending_acks: HashMap<PeerId, Vec<String>>,
     resync_at: HashMap<PeerId, u64>,
     rekey_at: HashMap<PeerId, u64>,
     early: HashMap<PeerId, VecDeque<(Packet, u64)>>,
@@ -258,6 +279,7 @@ impl Mesh {
             id,
             text: text.to_owned(),
             sent_at: None,
+            rounds: 0,
         });
         if self.sending_transport(to).is_some() {
             self.pump(to, now, &mut out);
@@ -323,12 +345,8 @@ impl Mesh {
 
     /// Start a handshake as initiator. False if the table is full.
     fn initiate(&mut self, to: PeerId, now: u64, out: &mut Vec<Effect>) -> bool {
-        let already = matches!(
-            self.dms.sessions.get(&to),
-            Some(Session::Handshaking { .. })
-        );
-        if !already && self.handshakes_in_flight() >= HANDSHAKES_MAX {
-            tracing::debug!("handshake table full; not initiating with {to}");
+        if !self.handshake_allowed(to, now, false) {
+            tracing::debug!("handshake rate limit; not initiating with {to}");
             return false;
         }
         let (hs, m1) = match Handshake::initiate(&self.me.noise_secret_bytes()) {
@@ -395,8 +413,15 @@ impl Mesh {
             // A fresh message 1 (re)starts us as responder. The stall timer
             // keeps running: repeated message 1s can't hold a session hostage.
             Some(Session::Handshaking {
-                previous, started, ..
-            }) if fresh => (None, previous, started),
+                hs,
+                previous,
+                started,
+            }) if fresh => {
+                if hs.role() == Role::Initiator {
+                    self.dms.yielded.insert(from);
+                }
+                (None, previous, started)
+            }
             Some(Session::Established(t)) if fresh => {
                 self.dms.rekey_at.insert(from, now);
                 (None, Some(t), now)
@@ -424,6 +449,10 @@ impl Mesh {
             None if previous.is_none() && self.handshakes_in_flight() >= HANDSHAKES_MAX => {
                 tracing::debug!("handshake table full; ignoring initiation from {from}");
                 return;
+            }
+            None if !self.handshake_allowed(from, now, true) => {
+                tracing::debug!("handshake rate limit; ignoring initiation from {from}");
+                return restore(self, previous);
             }
             None => match Handshake::respond(&self.me.noise_secret_bytes()) {
                 Ok(r) => r,
@@ -467,9 +496,19 @@ impl Mesh {
                     tracing::warn!("handshake key for {from} differs from its announce");
                     return restore(self, previous);
                 }
+                if previous.is_none() && !self.room_for_session() {
+                    tracing::warn!("session table full; dropping handshake with {from}");
+                    return;
+                }
                 tracing::info!("noise: session established with {from} ({role:?})");
                 self.dms.sessions.insert(from, Session::Established(t));
                 self.dms.attempts.remove(&from);
+                self.dms.yielded.remove(&from);
+                for id in self.dms.pending_acks.remove(&from).unwrap_or_default() {
+                    if let Some(ack) = self.encrypt_to(from, &private::delivered(&id), now) {
+                        out.push(ack);
+                    }
+                }
                 // Fresh keys: whatever wasn't acknowledged may never have been
                 // readable on the other side. Send it all again.
                 if let Some(q) = self.dms.pending.get_mut(&from) {
@@ -490,12 +529,71 @@ impl Mesh {
         }
     }
 
+    /// Handshakes others started with us that haven't finished.
     fn handshakes_in_flight(&self) -> usize {
         self.dms
             .sessions
             .values()
-            .filter(|s| matches!(s, Session::Handshaking { .. }))
+            .filter(
+                |s| matches!(s, Session::Handshaking { hs, .. } if hs.role() == Role::Responder),
+            )
             .count()
+    }
+
+    /// Sliding-window limit on handshakes (per peer; responses also in
+    /// total); records the handshake when allowed.
+    fn handshake_allowed(&mut self, peer: PeerId, now: u64, responding: bool) -> bool {
+        let fresh = |q: &mut VecDeque<u64>| {
+            while q
+                .front()
+                .is_some_and(|at| now.saturating_sub(*at) >= 60_000)
+            {
+                q.pop_front();
+            }
+        };
+        fresh(&mut self.dms.hs_global);
+        if responding && self.dms.hs_global.len() >= RESPONSES_PER_MINUTE {
+            return false;
+        }
+        let q = self.dms.hs_sent.entry(peer).or_default();
+        fresh(q);
+        if q.len() >= HANDSHAKES_PER_PEER_MINUTE {
+            return false;
+        }
+        q.push_back(now);
+        if responding {
+            self.dms.hs_global.push_back(now);
+        }
+        true
+    }
+
+    fn established_count(&self) -> usize {
+        self.dms
+            .sessions
+            .values()
+            .filter(|s| matches!(s, Session::Established(_)))
+            .count()
+    }
+
+    /// Make room for one more established session, evicting a stranger's
+    /// (not a current peer, nothing queued for it) if needed.
+    fn room_for_session(&mut self) -> bool {
+        if self.established_count() < SESSIONS_MAX {
+            return true;
+        }
+        let victim = self.dms.sessions.iter().find_map(|(id, s)| {
+            (matches!(s, Session::Established(_))
+                && !self.peers.contains_key(id)
+                && !self.dms.pending.contains_key(id))
+            .then_some(*id)
+        });
+        match victim {
+            Some(id) => {
+                self.dms.sessions.remove(&id);
+                true
+            }
+            None => false,
+        }
     }
 
     /// A `noiseEncrypted` addressed to us.
@@ -541,6 +639,17 @@ impl Mesh {
                 if let Some(ack) = self.encrypt_to(from, &private::delivered(&id), now) {
                     out.push(ack);
                 }
+                // Sent under the old keys while they re-handshake with us: if
+                // they already dropped those keys, send it again afterwards.
+                if matches!(
+                    self.dms.sessions.get(&from),
+                    Some(Session::Handshaking { .. })
+                ) {
+                    let q = self.dms.pending_acks.entry(from).or_default();
+                    if q.len() < PENDING_ACKS_MAX {
+                        q.push(id.clone());
+                    }
+                }
                 if !self.remember_dm(&id) {
                     return;
                 }
@@ -576,10 +685,17 @@ impl Mesh {
         }
         if let Some(q) = self.dms.pending.get_mut(&from) {
             q.retain(|p| p.id != id);
+            // The session works: nothing else queued is lost yet.
+            for p in q.iter_mut() {
+                p.rounds = 0;
+            }
             if q.is_empty() {
                 self.dms.pending.remove(&from);
-                self.dms.rounds.remove(&from);
             }
+        }
+        // Only track statuses for messages still in the log.
+        if !self.dms.status.contains_key(id) {
+            return;
         }
         let current = self.dms.status.get(id).copied();
         let rank = |s: Option<DmStatus>| match s {
@@ -607,7 +723,7 @@ impl Mesh {
 
     fn fail_pending(&mut self, peer: PeerId, out: &mut Vec<Effect>) {
         self.dms.attempts.remove(&peer);
-        self.dms.rounds.remove(&peer);
+        self.dms.yielded.remove(&peer);
         for p in self.dms.pending.remove(&peer).unwrap_or_default() {
             out.push(self.status(&p.id, peer, DmStatus::Failed));
         }
@@ -615,15 +731,17 @@ impl Mesh {
 
     /// Retry a handshake for `peer`'s queue, or fail it when out of attempts.
     fn retry_handshake(&mut self, peer: PeerId, now: u64, out: &mut Vec<Effect>) {
-        let tries = self.dms.attempts.entry(peer).or_insert(0);
-        if *tries >= HANDSHAKE_ATTEMPTS {
+        // An attempt we abandoned to their (possibly forged) message 1
+        // doesn't count.
+        let free = self.dms.yielded.remove(&peer);
+        let tries = self.dms.attempts.get(&peer).copied().unwrap_or(0);
+        if tries >= HANDSHAKE_ATTEMPTS {
             self.fail_pending(peer, out);
             return;
         }
-        *tries += 1;
-        if !self.initiate(peer, now, out) {
-            // Table full: try again next tick, still counting attempts.
-            tracing::debug!("deferring handshake with {peer}");
+        // Rate-limited: try again next tick without spending an attempt.
+        if self.initiate(peer, now, out) && !free {
+            self.dms.attempts.insert(peer, tries + 1);
         }
     }
 
@@ -660,22 +778,42 @@ impl Mesh {
                 // Keys but no ack in time: the peer may have lost its session.
                 Some(Session::Established(_)) => {
                     self.pump(peer, now, out);
-                    let q = self.dms.pending.get(&peer);
-                    let overdue = q.is_some_and(|q| {
-                        q.iter().any(|p| {
-                            p.sent_at
-                                .is_none_or(|at| now.saturating_sub(at) > ACK_TIMEOUT_MS)
-                        })
-                    });
-                    if overdue {
-                        let round = self.dms.rounds.entry(peer).or_insert(0);
-                        *round += 1;
-                        if *round > RESEND_ROUNDS {
-                            self.fail_pending(peer, out);
-                        } else {
-                            self.dms.attempts.insert(peer, 0);
-                            self.retry_handshake(peer, now, out);
+                    let mut failed = Vec::new();
+                    let mut rehandshake = false;
+                    for p in self.dms.pending.get_mut(&peer).into_iter().flatten() {
+                        match p.sent_at {
+                            // Couldn't encrypt on this session at all.
+                            None => rehandshake = true,
+                            Some(at)
+                                if now.saturating_sub(at)
+                                    > ACK_TIMEOUT_MS * (1 + p.rounds as u64) =>
+                            {
+                                p.rounds += 1;
+                                // Restart this round's clock either way.
+                                p.sent_at = Some(now);
+                                if p.rounds > RESEND_ROUNDS {
+                                    failed.push(p.id.clone());
+                                } else {
+                                    rehandshake = true;
+                                }
+                            }
+                            Some(_) => {}
                         }
+                    }
+                    if !failed.is_empty()
+                        && let Some(q) = self.dms.pending.get_mut(&peer)
+                    {
+                        q.retain(|p| !failed.contains(&p.id));
+                        if q.is_empty() {
+                            self.dms.pending.remove(&peer);
+                        }
+                    }
+                    for id in failed {
+                        out.push(self.status(&id, peer, DmStatus::Failed));
+                    }
+                    if rehandshake {
+                        self.dms.attempts.insert(peer, 0);
+                        self.retry_handshake(peer, now, out);
                     }
                 }
                 // No session at all (timed out, forgotten, or never made).
@@ -693,6 +831,16 @@ impl Mesh {
         self.dms
             .rekey_at
             .retain(|_, at| now.saturating_sub(*at) < REKEY_COOLDOWN_MS);
+        self.dms
+            .hs_sent
+            .retain(|_, q| q.back().is_some_and(|at| now.saturating_sub(*at) < 60_000));
+        let sessions = &self.dms.sessions;
+        self.dms
+            .pending_acks
+            .retain(|id, _| matches!(sessions.get(id), Some(Session::Handshaking { .. })));
+        self.dms
+            .yielded
+            .retain(|id| sessions.contains_key(id) || self.dms.pending.contains_key(id));
     }
 
     /// Forget a peer's session (forget, or a leave). Queued messages to it
@@ -700,6 +848,7 @@ impl Mesh {
     pub(super) fn drop_session(&mut self, peer: PeerId) {
         self.dms.sessions.remove(&peer);
         self.dms.early.remove(&peer);
+        self.dms.pending_acks.remove(&peer);
     }
 }
 
@@ -911,25 +1060,118 @@ mod tests {
         assert_eq!(b.handshakes_in_flight(), 0);
     }
 
+    fn stranger_message_one(to: PeerId, now: u64) -> Packet {
+        let liar = Identity::generate();
+        let (_, m1) = Handshake::initiate(&liar.noise_secret_bytes()).unwrap();
+        let mut p = Packet::new(MessageType::NoiseHandshake, liar.peer_id(), m1);
+        p.recipient = Some(to);
+        p.timestamp = now;
+        p
+    }
+
     #[test]
     fn spoofed_initiations_are_bounded() {
         let (_, mut b) = linked_pair();
-        for _ in 0..(HANDSHAKES_MAX + 20) {
-            let liar = Identity::generate();
-            let (_, m1) = Handshake::initiate(&liar.noise_secret_bytes()).unwrap();
-            let mut p = Packet::new(MessageType::NoiseHandshake, liar.peer_id(), m1);
-            p.recipient = Some(b.peer_id());
-            p.timestamp = NOW;
-            b.on_frame(2, &wire(&p), NOW, &mut rng());
+        let mut replies = 0;
+        for _ in 0..(HANDSHAKES_MAX + 40) {
+            let p = stranger_message_one(b.peer_id(), NOW);
+            let fx = b.on_frame(2, &wire(&p), NOW, &mut rng());
+            replies += of(&fx, MessageType::NoiseHandshake).len();
         }
-        assert_eq!(b.handshakes_in_flight(), HANDSHAKES_MAX);
-        // Our own sends can't start new handshakes past the cap either.
-        let other = Identity::generate().peer_id();
-        b.send_private(other, "x", NOW, &mut rng()).unwrap();
-        assert_eq!(b.handshakes_in_flight(), HANDSHAKES_MAX);
+        assert!(b.handshakes_in_flight() <= HANDSHAKES_MAX);
+        assert_eq!(replies, RESPONSES_PER_MINUTE.min(HANDSHAKES_MAX));
         // They expire, freeing room for real peers.
         b.tick(NOW + HANDSHAKE_TIMEOUT_MS + 1, &mut rng());
-        assert!(b.handshakes_in_flight() <= 1);
+        assert_eq!(b.handshakes_in_flight(), 0);
+    }
+
+    #[test]
+    fn stranger_flood_cannot_fail_or_block_our_messages() {
+        let (mut a, mut b) = established_pair();
+        a.dms = Dms::default(); // force a fresh handshake for the next DM
+        b.dms = Dms::default();
+        for _ in 0..(HANDSHAKES_MAX + 40) {
+            let p = stranger_message_one(a.peer_id(), NOW);
+            a.on_frame(1, &wire(&p), NOW, &mut rng());
+        }
+        // Our own handshake still goes out, and the DM gets through.
+        let fx = a
+            .send_private(b.peer_id(), "pese a todo", NOW, &mut rng())
+            .unwrap();
+        assert_eq!(of(&fx, MessageType::NoiseHandshake).len(), 1);
+        let (at_a, at_b) = pump(&mut a, &mut b, fx, NOW);
+        assert_eq!(private_msgs(&at_b)[0].text, "pese a todo");
+        assert!(!statuses(&at_a).contains(&DmStatus::Failed));
+    }
+
+    #[test]
+    fn message_one_flood_from_one_peer_is_rate_limited() {
+        let (a, mut b) = linked_pair();
+        let mut replies = 0;
+        for i in 0..200u64 {
+            let liar = Identity::generate();
+            let (_, m1) = Handshake::initiate(&liar.noise_secret_bytes()).unwrap();
+            let mut p = Packet::new(MessageType::NoiseHandshake, a.peer_id(), m1);
+            p.recipient = Some(b.peer_id());
+            p.timestamp = NOW + i;
+            let fx = b.on_frame(2, &wire(&p), NOW + i * 10, &mut rng());
+            replies += of(&fx, MessageType::NoiseHandshake).len();
+        }
+        assert!(replies <= HANDSHAKES_PER_PEER_MINUTE, "{replies} replies");
+    }
+
+    #[test]
+    fn forged_crossing_cannot_burn_our_attempts() {
+        // Only the higher peer ID yields on a crossed message 1.
+        let (mut a, mut b) = linked_pair();
+        if a.peer_id() < b.peer_id() {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let (ia, ib) = (a.peer_id(), b.peer_id());
+        let fx = a.send_private(ib, "insisto", NOW, &mut rng()).unwrap();
+        assert_eq!(of(&fx, MessageType::NoiseHandshake).len(), 1);
+        // A forger replays "b's" message 1 at a for two minutes.
+        let mut now = NOW;
+        let mut failed = false;
+        for i in 0..240u64 {
+            now += 500;
+            let liar = Identity::generate();
+            let (_, m1) = Handshake::initiate(&liar.noise_secret_bytes()).unwrap();
+            let mut p = Packet::new(MessageType::NoiseHandshake, ib, m1);
+            p.recipient = Some(ia);
+            p.timestamp = now + i;
+            a.on_frame(1, &wire(&p), now, &mut rng());
+            failed |= statuses(&a.tick(now, &mut rng())).contains(&DmStatus::Failed);
+        }
+        assert!(!failed, "forged crossings must not exhaust the attempts");
+        // The forger stops; the next retry reaches the real b.
+        let mut delivered = false;
+        for _ in 0..40 {
+            now += 3_000;
+            let fx = a.tick(now, &mut rng());
+            let (at_a, at_b) = pump(&mut a, &mut b, fx, now);
+            delivered |= private_msgs(&at_b).iter().any(|m| m.text == "insisto");
+            failed |= statuses(&at_a).contains(&DmStatus::Failed);
+            if delivered {
+                break;
+            }
+        }
+        assert!(delivered && !failed);
+    }
+
+    #[test]
+    fn slow_ack_is_not_a_failure() {
+        let (mut a, mut b) = established_pair();
+        let fx = a
+            .send_private(b.peer_id(), "lento", NOW, &mut rng())
+            .unwrap();
+        let ack = deliver(&fx, &mut b, 2, NOW);
+        // The ack takes 20 s over a long relay path; a re-handshakes meanwhile.
+        let fx = a.tick(NOW + 20_000, &mut rng());
+        assert!(!statuses(&fx).contains(&DmStatus::Failed));
+        let at_a = deliver(&ack, &mut a, 1, NOW + 20_000);
+        assert!(statuses(&at_a).contains(&DmStatus::Delivered));
+        assert!(a.dms.pending.is_empty());
     }
 
     #[test]
@@ -986,13 +1228,29 @@ mod tests {
         let (mut a, b) = established_pair();
         a.send_private(b.peer_id(), "eco", NOW, &mut rng()).unwrap();
         let mut now = NOW;
-        let mut failed = false;
-        for _ in 0..30 {
+        let mut failed_at = None;
+        let mut handshakes: Vec<u64> = Vec::new();
+        for _ in 0..100 {
             now += 3_000;
-            failed |= statuses(&a.tick(now, &mut rng())).contains(&DmStatus::Failed);
+            let fx = a.tick(now, &mut rng());
+            handshakes.extend(of(&fx, MessageType::NoiseHandshake).iter().map(|_| now));
+            if failed_at.is_none() && statuses(&fx).contains(&DmStatus::Failed) {
+                failed_at = Some(now);
+            }
         }
-        assert!(failed);
+        // Retries outlast iOS's 60 s rollback cooldown, then give up.
+        let failed_at = failed_at.expect("eventually fails");
+        assert!(
+            failed_at - NOW > 60_000,
+            "gave up after {} ms",
+            failed_at - NOW
+        );
         assert!(a.dms.pending.is_empty());
+        // Never more than iOS's 10 handshake messages per peer per minute.
+        for (i, t) in handshakes.iter().enumerate() {
+            let in_minute = handshakes[i..].iter().filter(|u| **u - *t < 60_000).count();
+            assert!(in_minute <= HANDSHAKES_PER_PEER_MINUTE);
+        }
     }
 
     #[test]
