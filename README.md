@@ -2,7 +2,9 @@
 
 A Rust/Ratatui terminal client for [BitChat](https://bitchat.free), with Bluetooth mesh and internet location channels.
 
-Unofficial and experimental. **Public chat is unencrypted. Encrypted direct messages are not supported.**
+Unofficial and experimental. **Public chat is unencrypted.** Direct messages over the Bluetooth mesh are end-to-end encrypted with Noise XX, wire-compatible with the iOS and Android apps.
+
+> Fork of [jfrader/bitchat-linux](https://github.com/jfrader/bitchat-linux) that adds encrypted mesh DMs (`/msg`). All credit for the original client goes to its author.
 
 ## Build and run
 
@@ -44,14 +46,28 @@ Startup options: `--geohash <geohash>`, repeatable `--relay <url>`, and `--no-bl
 | Esc | Close help or clear the draft |
 | Ctrl-C / `/quit` | Quit and stop both transports |
 | `/mesh`, `/internet`, `#mesh`, `#<geohash>` | Select a room |
+| `/msg <nick> [text]`, `/dm` | Encrypted direct message (opens an `@nick` room) |
 | `/nick <name>` | Set nickname |
 | `/radio auto\|balanced\|saver\|off` | Set Bluetooth radio mode |
 | `/clear` | Clear the selected room's local history |
 | `//text` | Send text beginning with `/` |
 
+## Direct messages
+
+`/msg <nickname> [text]` (or `/dm`) opens an `@nickname` room with a peer you can see in the sidebar and sends the text there. A peer ID prefix (4+ hex characters) also works when two peers share a nickname. Everything typed in an `@` room stays private; Tab cycles through `#mesh`, `#<geohash>` and open `@` rooms.
+
+How it works, matching the phone apps (see BitChat's [WHITEPAPER](https://github.com/permissionlesstech/bitchat/blob/main/WHITEPAPER.md) §5.1):
+
+- `Noise_XX_25519_ChaChaPoly_SHA256` handshake with the same Curve25519 key your peer ID is derived from; the remote key must match the sender's peer ID and its announce.
+- Transport frames carry a 4-byte nonce prefix with a 1024-message replay window, so out-of-order mesh delivery still decrypts.
+- Payloads are typed (`0x01` message, `0x02` read, `0x03` delivered); we answer every message with a delivery ack. Marks after your messages: `…` sending, `✓` sent, `✓✓` delivered, `✗` failed.
+- If both sides start a handshake at once, the lower peer ID keeps the initiator role (as iOS does).
+
+Not yet: Nostr DMs, offline couriers (Noise X + prekeys), read receipts, private files, groups and verification. Messages are limited to 255 bytes (the wire format's one-byte length). Unsent DMs are retried for three handshake attempts, then marked failed; they are not stored on disk.
+
 ## Limits and data
 
-`/dm` and `/msg` are rejected, never sent as public messages. A mesh message with no connected peers is not confirmed delivered. A relay acknowledgement is not a read receipt. Phone proof-of-work filters may hide unmined internet messages.
+`/dm` and `/msg` never fall back to the public room: an unknown peer is an error. A mesh message with no connected peers is not confirmed delivered. A relay acknowledgement is not a read receipt. Phone proof-of-work filters may hide unmined internet messages.
 
 Recent failed sends appear as **Not sent** in their room for the current session. They are not retried automatically.
 

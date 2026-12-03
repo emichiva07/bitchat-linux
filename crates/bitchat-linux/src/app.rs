@@ -26,6 +26,9 @@ pub struct App {
     pub scroll: usize,
     mesh_messages: VecDeque<Message>,
     internet_messages: VecDeque<Message>,
+    private_messages: HashMap<String, VecDeque<Message>>,
+    /// Delivery state of our own direct messages, by message ID.
+    pub dm_status: HashMap<String, bitchatd::DmStatus>,
     failed_sends: VecDeque<FailedSend>,
     drafts: HashMap<Room, Input>,
     last_mesh_state: Option<bitchatd::RadioState>,
@@ -55,6 +58,8 @@ impl App {
             scroll: 0,
             mesh_messages: VecDeque::new(),
             internet_messages: VecDeque::new(),
+            private_messages: HashMap::new(),
+            dm_status: HashMap::new(),
             failed_sends: VecDeque::new(),
             drafts: HashMap::new(),
             last_mesh_state: None,
@@ -111,7 +116,30 @@ impl App {
                 {
                     return;
                 }
+                if let Room::Private(id) = &message.room
+                    && !message.mine
+                    && self.room != message.room
+                {
+                    let from = bitchatd::clean_message(&message.nickname);
+                    self.notice = Some(format!("Private message from {from} — /msg {from}").into());
+                    let _ = id;
+                }
                 self.insert(message);
+            }
+            Update::DmStatus { id, status } => {
+                // Never move backwards (a late "sent" after "delivered").
+                use bitchatd::DmStatus::*;
+                let rank = |s: &bitchatd::DmStatus| match s {
+                    Sending => 0,
+                    Failed => 1,
+                    Sent => 2,
+                    Delivered => 3,
+                    Read => 4,
+                };
+                let entry = self.dm_status.entry(id).or_insert(status);
+                if rank(&status) >= rank(entry) {
+                    *entry = status;
+                }
             }
             Update::InternetStatus {
                 geohash,
@@ -162,9 +190,10 @@ impl App {
     }
 
     fn insert(&mut self, message: Message) {
-        let messages = match message.room {
+        let messages = match &message.room {
             Room::Mesh => &mut self.mesh_messages,
             Room::Internet(_) => &mut self.internet_messages,
+            Room::Private(id) => self.private_messages.entry(id.clone()).or_default(),
         };
         if messages.iter().any(|old| old.id == message.id) {
             return;
@@ -212,10 +241,72 @@ impl App {
     }
 
     pub fn messages(&self) -> &VecDeque<Message> {
-        match self.room {
+        static EMPTY: VecDeque<Message> = VecDeque::new();
+        match &self.room {
             Room::Mesh => &self.mesh_messages,
             Room::Internet(_) => &self.internet_messages,
+            Room::Private(id) => self.private_messages.get(id).unwrap_or(&EMPTY),
         }
+    }
+
+    /// Open direct-message rooms, most recent first.
+    pub fn private_rooms(&self) -> Vec<String> {
+        let mut rooms: Vec<(u64, &String)> = self
+            .private_messages
+            .iter()
+            .map(|(id, m)| (m.back().map_or(0, |m| m.timestamp_ms), id))
+            .collect();
+        rooms.sort_by_key(|r| std::cmp::Reverse(r.0));
+        rooms.into_iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// Display label: direct rooms show the peer's nickname when known.
+    pub fn room_label(&self, room: &Room) -> String {
+        match room {
+            Room::Private(id) => {
+                let nick = self
+                    .peers
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.nickname.clone())
+                    .or_else(|| {
+                        self.private_messages
+                            .get(id)
+                            .and_then(|m| m.iter().rev().find(|m| !m.mine))
+                            .map(|m| m.nickname.clone())
+                    });
+                match nick {
+                    Some(nick) => format!("@{nick}"),
+                    None => room.label(),
+                }
+            }
+            _ => room.label(),
+        }
+    }
+
+    /// Find a nearby peer by nickname (case-insensitive) or ID prefix.
+    fn find_peer(&self, name: &str) -> Result<String, String> {
+        let name = name.trim_start_matches('@');
+        let lower = name.to_lowercase();
+        let hits: Vec<&bitchatd::PeerView> = self
+            .peers
+            .iter()
+            .filter(|p| {
+                p.nickname.to_lowercase() == lower || (name.len() >= 4 && p.id.starts_with(&lower))
+            })
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok(one.id.clone()),
+            [] => Err(format!("No nearby peer named {name}")),
+            _ => Err(format!(
+                "Several peers match {name}; use the ID shown in the sidebar"
+            )),
+        }
+    }
+
+    pub fn open_private(&mut self, peer_id: String) -> bool {
+        self.private_messages.entry(peer_id.clone()).or_default();
+        self.switch_room(Room::Private(peer_id))
     }
 
     pub fn failed_sends(&self) -> impl Iterator<Item = &FailedSend> {
@@ -256,13 +347,14 @@ impl App {
             KeyCode::Esc if self.help => self.help = false,
             KeyCode::Esc => self.input.reset(),
             KeyCode::Tab if !self.help => {
-                let room = match &self.room {
-                    Room::Mesh => self
-                        .geohash
-                        .as_ref()
-                        .map_or(Room::Mesh, |hash| Room::Internet(hash.clone())),
-                    Room::Internet(_) => Room::Mesh,
-                };
+                // Cycle #mesh → #geohash → each open @dm → #mesh.
+                let mut cycle = vec![Room::Mesh];
+                cycle.extend(self.geohash.iter().map(|h| Room::Internet(h.clone())));
+                let mut dms: Vec<String> = self.private_messages.keys().cloned().collect();
+                dms.sort();
+                cycle.extend(dms.into_iter().map(Room::Private));
+                let at = cycle.iter().position(|r| r == &self.room).unwrap_or(0);
+                let room = cycle[(at + 1) % cycle.len()].clone();
                 self.switch_room(room);
             }
             KeyCode::PageUp if !self.help => self.scroll = self.scroll.saturating_add(SCROLL_LINES),
@@ -322,6 +414,33 @@ impl App {
                 nickname: self.nickname.clone(),
             });
         }
+        if let Some(rest) = text
+            .strip_prefix("/msg ")
+            .or_else(|| text.strip_prefix("/dm "))
+        {
+            self.input.reset();
+            let rest = rest.trim_start();
+            let (name, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let peer = match self.find_peer(name) {
+                Ok(peer) => peer,
+                Err(error) => {
+                    self.notice = Some(error.into());
+                    return None;
+                }
+            };
+            if !self.open_private(peer.clone()) {
+                return None;
+            }
+            let body = body.trim();
+            if body.is_empty() {
+                return None;
+            }
+            return Some(Action::Send {
+                room: Room::Private(peer),
+                text: body.to_owned(),
+                nickname: self.nickname.clone(),
+            });
+        }
         if let Some(name) = text.strip_prefix("/nick ") {
             let action = match bitchatd::sanitize_nickname(name) {
                 Some(name) => Some(Action::Nickname(name)),
@@ -366,9 +485,14 @@ impl App {
                 }
             },
             ("/clear", None, true) => {
-                match self.room {
+                match &self.room {
                     Room::Mesh => self.mesh_messages.clear(),
                     Room::Internet(_) => self.internet_messages.clear(),
+                    Room::Private(id) => {
+                        if let Some(m) = self.private_messages.get_mut(id) {
+                            m.clear();
+                        }
+                    }
                 }
                 self.failed_sends.retain(|send| send.room != self.room);
                 if self
@@ -387,7 +511,7 @@ impl App {
             }
             ("/quit", None, true) => Some(Action::Quit),
             ("/dm" | "/msg", _, _) => {
-                self.notice = Some("Encrypted DMs are not implemented".into());
+                self.notice = Some("Use /msg <nickname> [text]".into());
                 None
             }
             _ => {
@@ -455,8 +579,9 @@ mod tests {
     #[test]
     fn commands_and_dm_safety() {
         let mut app = App::new("me".into(), None);
+        // No such peer: nothing is sent, least of all to a public room.
         assert_eq!(submit(&mut app, "/dm alice secret"), None);
-        assert_eq!(app.notice_text(), Some("Encrypted DMs are not implemented"));
+        assert_eq!(app.notice_text(), Some("No nearby peer named alice"));
         assert_eq!(
             submit(&mut app, "//dm secret"),
             Some(Action::Send {
@@ -678,7 +803,66 @@ mod tests {
             })
         );
         assert_eq!(submit(&mut app, "/msg alice private"), None);
-        assert_eq!(app.notice_text(), Some("Encrypted DMs are not implemented"));
+        assert_eq!(app.notice_text(), Some("No nearby peer named alice"));
+    }
+
+    fn peer(id: &str, nick: &str) -> bitchatd::PeerView {
+        bitchatd::PeerView {
+            id: id.into(),
+            nickname: nick.into(),
+            fingerprint: String::new(),
+            direct: true,
+            last_seen: 0,
+        }
+    }
+
+    #[test]
+    fn msg_opens_a_private_room_and_sends_there() {
+        let mut app = App::new("me".into(), None);
+        app.peers = vec![
+            peer("a1b2c3d4e5f60718", "Alice"),
+            peer("ffee000000000001", "bob"),
+        ];
+        let sent = submit(&mut app, "/msg alice hola  mundo");
+        assert_eq!(
+            sent,
+            Some(Action::Send {
+                room: Room::Private("a1b2c3d4e5f60718".into()),
+                text: "hola  mundo".into(),
+                nickname: "me".into()
+            })
+        );
+        assert_eq!(app.room, Room::Private("a1b2c3d4e5f60718".into()));
+        assert_eq!(app.room_label(&app.room), "@Alice");
+        // Plain text in the private room stays private.
+        assert_eq!(
+            submit(&mut app, "otra"),
+            Some(Action::Send {
+                room: Room::Private("a1b2c3d4e5f60718".into()),
+                text: "otra".into(),
+                nickname: "me".into()
+            })
+        );
+        // Open without text; ID prefix works too.
+        assert_eq!(submit(&mut app, "/dm ffee0000"), None);
+        assert_eq!(app.room, Room::Private("ffee000000000001".into()));
+        // Tab cycles mesh → dms.
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        assert_eq!(app.room, Room::Mesh);
+    }
+
+    #[test]
+    fn dm_status_never_regresses() {
+        let mut app = App::new("me".into(), None);
+        app.apply(Update::DmStatus {
+            id: "x".into(),
+            status: bitchatd::DmStatus::Delivered,
+        });
+        app.apply(Update::DmStatus {
+            id: "x".into(),
+            status: bitchatd::DmStatus::Sent,
+        });
+        assert_eq!(app.dm_status["x"], bitchatd::DmStatus::Delivered);
     }
 
     #[test]

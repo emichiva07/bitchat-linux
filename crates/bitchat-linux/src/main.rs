@@ -184,7 +184,12 @@ async fn run_ui(
                 }
             },
             changed = mesh_changed(mesh_changes) => {
-                match changed {
+                if let Ok(event) = &changed
+                    && let Some(update) = private_update(event)
+                {
+                    app.apply(update);
+                }
+                match changed.map(|_| ()) {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Some(mesh) = mesh {
                             app.apply_mesh(mesh.snapshot());
@@ -205,11 +210,35 @@ async fn run_ui(
     Ok(())
 }
 
+/// Direct-message events from the mesh engine, as UI updates.
+fn private_update(event: &serde_json::Value) -> Option<Update> {
+    let data = event.get("data")?;
+    match event.get("event")?.as_str()? {
+        "private" => {
+            let m: bitchatd::PrivateMessage = serde_json::from_value(data.clone()).ok()?;
+            Some(Update::Message(bitchat_linux::types::Message {
+                id: m.id,
+                room: Room::Private(m.peer_id.clone()),
+                author: m.peer_id,
+                nickname: m.nickname,
+                text: m.text,
+                timestamp_ms: m.timestamp,
+                mine: m.mine,
+            }))
+        }
+        "dmStatus" => Some(Update::DmStatus {
+            id: data.get("id")?.as_str()?.to_owned(),
+            status: serde_json::from_value(data.get("status")?.clone()).ok()?,
+        }),
+        _ => None,
+    }
+}
+
 async fn mesh_changed(
     changes: &mut Option<broadcast::Receiver<serde_json::Value>>,
-) -> Result<(), broadcast::error::RecvError> {
+) -> Result<serde_json::Value, broadcast::error::RecvError> {
     match changes {
-        Some(changes) => changes.recv().await.map(|_| ()),
+        Some(changes) => changes.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -315,7 +344,23 @@ fn execute(
                 app.apply(Update::Notice(error.into()));
             }
         }
-        Action::Clear(Room::Internet(_)) => {}
+        Action::Clear(Room::Internet(_) | Room::Private(_)) => {}
+        Action::Send {
+            room: Room::Private(peer),
+            text,
+            ..
+        } => {
+            let result = mesh
+                .ok_or_else(|| "Bluetooth unavailable".to_owned())
+                .and_then(|mesh| mesh.send_private(&peer, &text));
+            if let Err(reason) = result {
+                app.apply(Update::SendFailed {
+                    room: Room::Private(peer),
+                    text,
+                    reason,
+                });
+            }
+        }
     }
     false
 }

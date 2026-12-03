@@ -10,6 +10,8 @@ pub const MAX_GEOHASH_LENGTH: usize = 12;
 pub enum Room {
     Mesh,
     Internet(String),
+    /// Encrypted direct messages with one mesh peer (by peer ID).
+    Private(String),
 }
 
 impl Room {
@@ -17,6 +19,7 @@ impl Room {
         match self {
             Self::Mesh => "#mesh".into(),
             Self::Internet(geohash) => format!("#{geohash}"),
+            Self::Private(id) => format!("@{}", &id[..id.len().min(8)]),
         }
     }
 }
@@ -86,6 +89,11 @@ pub enum Update {
         connected: usize,
     },
     Notice(Notice),
+    /// Delivery progress of a direct message we sent.
+    DmStatus {
+        id: String,
+        status: bitchatd::DmStatus,
+    },
     SendFailed {
         room: Room,
         text: String,

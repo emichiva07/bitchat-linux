@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add end-to-end encrypted direct messages over the Bluetooth mesh: Noise XX sessions wire-compatible with iOS/Android (4-byte nonce prefix, replay window, crossed-handshake tie-break), typed payloads with delivery acks, `/msg` / `/dm` with `@nickname` rooms and delivery marks.
 - Add a standalone Ratatui client for public BitChat Bluetooth mesh and Nostr location channels.
 - Add nickname and radio controls, independent transport status, scrollback and failed-send feedback.
 - Keep failed sends visible per room and report Bluetooth history-write errors.

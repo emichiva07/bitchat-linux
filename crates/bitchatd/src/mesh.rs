@@ -17,6 +17,10 @@ use bitchat_proto::{MAX_TTL, MessageType, Packet, PeerId};
 use rand::Rng;
 use serde::Serialize;
 
+#[path = "mesh_noise.rs"]
+mod noise_dm;
+pub use noise_dm::{DmStatus, PrivateMessage};
+
 /// Transport-assigned handle for one GATT link (either role).
 pub type LinkId = u64;
 
@@ -97,6 +101,15 @@ pub enum Event {
     Message(ChatMessage),
     Peers(Vec<PeerView>),
     Identity(Me),
+    /// An encrypted direct message, sent or received.
+    Private(PrivateMessage),
+    /// Progress of a direct message we sent.
+    #[serde(rename_all = "camelCase")]
+    DmStatus {
+        id: String,
+        peer_id: String,
+        status: DmStatus,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
@@ -173,6 +186,7 @@ pub struct Mesh {
     pins_dirty: bool,
     sync_bytes: usize,
     peers_dirty: bool,
+    dms: noise_dm::Dms,
 }
 
 impl Mesh {
@@ -216,6 +230,7 @@ impl Mesh {
             pins_dirty: false,
             sync_bytes: 0,
             peers_dirty: false,
+            dms: noise_dm::Dms::default(),
         };
         for m in history {
             mesh.push_log(m);
@@ -332,6 +347,7 @@ impl Mesh {
         let known = self.peers.remove(&id).is_some();
         self.link_peer.retain(|_, p| *p != id);
         self.sync_announces.remove(&id);
+        self.drop_session(id);
         if pinned {
             self.pins_dirty = true;
         }
@@ -417,6 +433,7 @@ impl Mesh {
             out.push(Effect::Event(Event::Peers(self.peers())));
         }
         self.seen_unverified.prune(now);
+        self.tick_dms(now, &mut out);
 
         if !self.links.is_empty() && now >= self.next_announce {
             out.push(Effect::Send {
@@ -690,6 +707,18 @@ impl Mesh {
         }
 
         match ptype {
+            // Private traffic for us: consumed, never relayed. Authenticity
+            // comes from the Noise session, not the (absent) signature.
+            Some(MessageType::NoiseHandshake | MessageType::NoiseEncrypted)
+                if packet.recipient == Some(self.my_id) =>
+            {
+                self.seen_unverified.insert(id, now);
+                if ptype == Some(MessageType::NoiseHandshake) {
+                    self.on_handshake(&packet, now, out);
+                } else {
+                    self.on_encrypted(&packet, now, out);
+                }
+            }
             Some(MessageType::Fragment) => {
                 self.seen_unverified.insert(id, now);
                 self.maybe_relay(link, &packet, age, rng, out);
@@ -741,6 +770,7 @@ impl Mesh {
                 self.seen.insert(id, now);
                 // A LEAVE with a payload leaves a channel, not the mesh.
                 if packet.payload.is_empty() && self.peers.remove(&packet.sender).is_some() {
+                    self.drop_session(packet.sender);
                     self.link_peer.retain(|_, p| *p != packet.sender);
                     self.peers_dirty = true;
                 }
@@ -1071,6 +1101,52 @@ pub fn sanitize_nickname(nick: &str) -> Option<String> {
         .take(NICKNAME_MAX)
         .collect();
     (!clean.is_empty()).then_some(clean)
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    pub use super::*;
+    pub use rand::SeedableRng;
+    pub use rand::rngs::StdRng;
+
+    pub const NOW: u64 = 1_750_000_000_000;
+
+    /// A fresh random generator per call, so message IDs differ.
+    pub fn rng() -> StdRng {
+        StdRng::from_entropy()
+    }
+
+    pub fn wire(p: &Packet) -> Vec<u8> {
+        p.encode_for_ble().unwrap()
+    }
+
+    pub fn deliver(effects: &[Effect], to: &mut Mesh, link: LinkId, now: u64) -> Vec<Effect> {
+        let mut got = Vec::new();
+        for e in effects {
+            if let Effect::Send { packet, .. } = e {
+                got.extend(to.on_frame(link, &wire(packet), now, &mut rng()));
+            }
+        }
+        got
+    }
+
+    /// Two nodes that have heard each other's direct announce: a reaches b
+    /// on link 1, b reaches a on link 2.
+    pub fn linked_pair() -> (Mesh, Mesh) {
+        let mut a = Mesh::new(Identity::generate(), "alice".into(), Vec::new());
+        let mut b = Mesh::new(Identity::generate(), "bob".into(), Vec::new());
+        hear(&mut a, &b, 1);
+        hear(&mut b, &a, 2);
+        (a, b)
+    }
+
+    fn hear(x: &mut Mesh, y: &Mesh, link: LinkId) {
+        x.on_link_up(link);
+        let mut ann = y.announce();
+        ann.timestamp = NOW;
+        y.me.sign(&mut ann);
+        x.on_frame(link, &wire(&ann), NOW, &mut rng());
+    }
 }
 
 #[cfg(test)]

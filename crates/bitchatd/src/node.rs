@@ -168,6 +168,20 @@ impl Node {
         })
     }
 
+    /// Send an encrypted direct message. `peer` is a peer ID (16 hex) or a
+    /// nickname of a peer we currently see.
+    pub fn send_private(&self, peer: &str, text: &str) -> Result<(), String> {
+        let fx = self.with_mesh(|m, rng| {
+            let id = m
+                .resolve_peer(peer)
+                .ok_or_else(|| format!("no peer named {peer}"))?;
+            m.send_private(id, text, bitchat_proto::now_ms(), rng)
+                .map_err(str::to_owned)
+        })?;
+        let _ = self.apply(fx);
+        Ok(())
+    }
+
     pub fn set_nickname(&self, nick: &str) -> Result<(), String> {
         let fx = self.with_mesh(|m, _| {
             let fx = m.set_nickname(nick).map_err(str::to_owned)?;

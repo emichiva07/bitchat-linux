@@ -9,9 +9,11 @@ pub mod compression;
 pub mod dedup;
 pub mod fragment;
 pub mod identity;
+pub mod noise;
 pub mod packet;
 pub mod padding;
 pub mod peer_id;
+pub mod private;
 pub mod relay;
 pub mod sync;
 

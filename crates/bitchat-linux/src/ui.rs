@@ -20,9 +20,9 @@ const NICK_WIDTH: usize = 9;
 const TEXT_COLUMN: usize = 18;
 
 const HELP: &[&str] = &[
-    "Public chat (unencrypted)",
+    "Public chat is unencrypted; /msg is end-to-end",
     "Enter       Send a message",
-    "Tab         Switch between mesh and Internet",
+    "Tab         Cycle rooms: mesh, Internet, @DMs",
     "PgUp/PgDn   Scroll chat history",
     "Esc         Clear draft / close help",
     "/join <geohash>    Join a location channel",
@@ -35,7 +35,7 @@ const HELP: &[&str] = &[
     "/help              Show this help",
     "/quit              Exit (or Ctrl-C)",
     "//text             Send a message beginning with /",
-    "Encrypted DMs are not implemented",
+    "/msg <nick> [text] Encrypted direct message",
     "Adapter off? rfkill unblock bluetooth; bluetoothctl power on",
 ];
 
@@ -126,6 +126,25 @@ enum Entry<'a> {
     Failed(&'a FailedSend),
 }
 
+/// Delivery mark after our own direct messages: … sending, ✓ sent,
+/// ✓✓ delivered, ✓✓ (bold) read, ✗ failed.
+fn dm_mark(app: &App, message: &crate::types::Message) -> Span<'static> {
+    if !message.mine || !matches!(message.room, Room::Private(_)) {
+        return Span::raw("");
+    }
+    let (mark, style) = match app.dm_status.get(&message.id) {
+        Some(bitchatd::DmStatus::Sending) | None => (" …", Style::default().fg(DIM)),
+        Some(bitchatd::DmStatus::Sent) => (" ✓", Style::default().fg(DIM)),
+        Some(bitchatd::DmStatus::Delivered) => (" ✓✓", Style::default().fg(DIM)),
+        Some(bitchatd::DmStatus::Read) => (" ✓✓", Style::default().add_modifier(Modifier::BOLD)),
+        Some(bitchatd::DmStatus::Failed) => (
+            " ✗ not delivered",
+            Style::default().fg(ratatui::style::Color::Red),
+        ),
+    };
+    Span::styled(mark, style)
+}
+
 fn chat_lines(app: &App) -> Vec<Line<'static>> {
     let mut entries: Vec<(u64, Entry<'_>)> = app
         .messages()
@@ -158,6 +177,7 @@ fn chat_lines(app: &App) -> Vec<Line<'static>> {
                     nick_span(message, NICK_WIDTH),
                     Span::styled("│ ", Style::default().fg(DIM)),
                     Span::raw(first),
+                    dm_mark(app, message),
                 ]));
                 lines.extend(
                     parts
@@ -225,6 +245,10 @@ pub fn render(frame: &mut Frame, app: &App) {
             Line::from(Span::styled("Rooms", Style::default().fg(DIM))),
             room_line("#mesh", app.room == Room::Mesh),
         ];
+        for id in app.private_rooms() {
+            let room = Room::Private(id);
+            lines.push(room_line(&app.room_label(&room), app.room == room));
+        }
         if let Some(hash) = &app.geohash {
             lines.push(room_line(
                 &format!("#{hash}"),
@@ -287,7 +311,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             )),
             rows[0],
         );
-        let room = label(&app.room.label());
+        let room = label(&app.room_label(&app.room));
         let prefix_width = room.chars().count() + 3;
         let input_area = rows[1];
         if (input_area.width as usize) > prefix_width {
@@ -467,6 +491,7 @@ mod tests {
             "/join <geohash>",
             "/radio auto|balanced|saver|off",
             "/clear",
+            "/msg <nick> [text]",
             "/quit",
             "rfkill unblock bluetooth; bluetoothctl power on",
         ] {
